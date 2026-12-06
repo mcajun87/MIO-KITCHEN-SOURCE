@@ -43,7 +43,7 @@ from shutil import rmtree
 from src.core.cpio import extract as cpio_extract
 from src.core.rsceutil import unpack as rsceutil_unpack
 
-from PySide6.QtCore import Qt, Signal, QObject, QPoint, QThread
+from PySide6.QtCore import Qt, Signal, QObject, QPoint, QThread, QEvent
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QHBoxLayout, QWidget, QTableWidgetItem, QLabel, \
     QHeaderView, QFrame, QAbstractItemView
 from qfluentwidgets import CheckBox, ComboBox, RadioButton, PushButton, ScrollArea, \
@@ -60,7 +60,7 @@ from src.core.payload_extract import extract_partitions_from_payload
 from src.core.pygpt.gpt_reader import GPTReader
 from src.qtui.settings import cfg
 from src.qtui.widgets import NewProjectDialog, PackSettingsDialog, ConvertImageMessageBox, \
-    PackSuperMessageBox, RepackZipMessageBox, GenericTaskWorker, MakeErofsMessageBox
+    PackSuperMessageBox, RepackZipMessageBox, GenericTaskWorker
 from src.core.romfs_parse import RomfsParse
 from src.core.splash_editor.src.logo_gen_decoder import process_splashimg
 from src.core.utils import gettype, call
@@ -622,6 +622,7 @@ class ProjectsPage(QFrame):
         self.scroll_layout.addStretch(1)
         self.setAcceptDrops(True)
         self.initDropOverlay()
+        self._installDropTargets(self)
         self.setStyleSheet("background: transparent")
         # set events
         events.refresh_projects.connect(self.refresh_projects)
@@ -632,11 +633,13 @@ class ProjectsPage(QFrame):
         """Creates a hidden, full-window overlay that alerts 'Drop Here' on drag move."""
         self.drop_overlay = QLabel(self.tr("Drop Here"), self)
         self.drop_overlay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.drop_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.drop_overlay.setGeometry(self.rect())
 
         # Modern semi-transparent dark tint design with a high-contrast accent border
         self.drop_overlay.setStyleSheet("""
             QLabel {
-                background-color: rgba(28, 28, 28, 0.85);
+                background-color: rgba(28, 28, 28, 217);
                 color: #0078d4;
                 font-size: 24px;
                 font-weight: bold;
@@ -645,6 +648,14 @@ class ProjectsPage(QFrame):
             }
         """)
         self.drop_overlay.hide()
+
+    def _installDropTargets(self, widget):
+        """Route file drops from child widgets through the page's drop handlers."""
+        widget.setAcceptDrops(True)
+        widget.installEventFilter(self)
+        for child in widget.findChildren(QWidget):
+            child.setAcceptDrops(True)
+            child.installEventFilter(self)
 
     def resizeEvent(self, event):
         """Ensures the drop overlay always scales to cover the exact canvas area."""
@@ -655,9 +666,15 @@ class ProjectsPage(QFrame):
         """Triggers immediately when a file boundary crosses over the window application edge."""
         # Validate that the object being dragged actually contains external file paths
         if event.mimeData().hasUrls():
-            event.acceptProposedAction()  # Acknowledge copy/move acceptance
-            self.drop_overlay.show()  # Flash the visual 'Drop Here' target overlay
-            self.drop_overlay.raise_()  # Bring to front layer
+            event.acceptProposedAction()
+            self.drop_overlay.show()
+            self.drop_overlay.raise_()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
         else:
             event.ignore()
 
@@ -1467,31 +1484,6 @@ class ProjectsPage(QFrame):
             self.format_task = GenericTaskWorker(self.conversion, src, dst, files)
             self.start_job(self.format_task)
 
-    def make_erofs(self):
-        dialog = MakeErofsMessageBox(self)
-        if dialog.exec_():
-            input_dir, output_path, algo, level, old_kernel = dialog.get_result()
-            self.make_erofs_task = GenericTaskWorker(
-                self.make_erofs_exec, input_dir, output_path, algo, level, old_kernel)
-            self.start_job(self.make_erofs_task)
-
-    def make_erofs_exec(self, input_dir: str, output_path: str, format_: str, level: int,
-                        old_kernel: bool = False, UTC: int = None) -> int:
-        if not UTC:
-            UTC = int(time.time())
-        name = os.path.basename(os.path.normpath(input_dir)) or 'erofs'
-        # mkfs.erofs usa -z<algoritmo>[,<nível>]; o algoritmo lz4 não aceita nível.
-        extra_ = f'{format_},{level}' if format_ != 'lz4' else format_
-        other_ = ['-E', 'legacy-compress'] if old_kernel else []
-        cmd = ['mkfs.erofs', *other_, f'-z{extra_}', '-T', f'{UTC}',
-               f'--mount-point=/{name}', output_path, input_dir]
-        if call(cmd, out=True) == 0 and os.access(output_path, os.F_OK):
-            self.show_info_bar(self.tr("Success"),
-                               self.tr("Pack Done！Output：%s") % output_path, 3, 3000)
-        else:
-            self.show_info_bar(self.tr("Error"), self.tr("Failed to pack EROFS!"), 1, 3000)
-        return 1
-
     def pack_super(self):
         if not project_manger.exist(cfg.currentProjectName.value):
             self.show_info_bar(self.tr("Warning"), self.tr("project's not exist"), 2)
@@ -1628,10 +1620,9 @@ class ProjectsPage(QFrame):
         self.super_btn.clicked.connect(self.pack_super)
         self.format_conv_btn = PushButton(self.tr("Format convertion"), container, FIF.EMBED)
         self.format_conv_btn.clicked.connect(self.convert_image)
-        self.make_erofs_btn = PushButton(self.tr("Make EROFS"), container, FIF.FOLDER)
-        self.make_erofs_btn.clicked.connect(self.make_erofs)
 
-        for btn in [self.super_btn, self.format_conv_btn, self.make_erofs_btn]:
+
+        for btn in [self.super_btn, self.format_conv_btn]:
             btn.setMinimumWidth(105)
             tools_layout.addWidget(btn)
 
