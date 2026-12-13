@@ -6,8 +6,9 @@
         "autoUnpack": false,
         "checkUpdate": false,
         "CpioImpl": "Python",
-        "currentProjectName": "LK去警告-v1.0.4",
+        "currentProjectName": "",
         "Language": "app_zh_CN.qm",
+        "oobeStep": "3",
         "pluginRepo": "https://raw.githubusercontent.com/ColdWindScholar/MPK_Plugins/main/",
         "ProjectStructure": "Single",
         "selinuxPatch": false,
@@ -20,7 +21,7 @@
             "Microsoft YaHei",
             "PingFang SC"
         ],
-        "ThemeColor": "#ff00b894",
+        "ThemeColor": "#ff009faa",
         "ThemeMode": "Dark"
     }
 }
