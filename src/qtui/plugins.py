@@ -5,7 +5,6 @@ import platform
 import subprocess
 import tempfile
 import zipfile
-from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO
 from io import StringIO
 from shutil import rmtree
@@ -23,10 +22,11 @@ from PySide6.QtWidgets import QWidget, QFileDialog, QStackedWidget
 from shiboken6 import isValid
 from qfluentwidgets import IconWidget, CardWidget, BodyLabel, FluentIcon, ScrollArea, \
     SearchLineEdit, TitleLabel, TransparentDropDownToolButton, RoundMenu, Action, InfoBar, InfoBarPosition, \
-    GroupHeaderCardWidget, LineEdit, SwitchButton, RadioButton, SegmentedWidget, InfoBarIcon
+    GroupHeaderCardWidget, LineEdit, SwitchButton, RadioButton, SegmentedWidget, InfoBarIcon, \
+    ExpandSettingCard, HorizontalSeparator, InfoBadge
 from qfluentwidgets import (MessageBoxBase, SubtitleLabel, CaptionLabel, TextBrowser,
                             PushButton)
-from qfluentwidgets import (ProgressBar, ImageLabel)
+from qfluentwidgets import (ProgressBar, ImageLabel, IndeterminateProgressRing)
 
 from src.qtui.widgets import GenericTaskWorker
 from src.core import imp
@@ -51,6 +51,7 @@ from src.qtui.plugin_magisk_patch import MagiskPatchDialog
 from src.qtui.plugin_merge_qcom_partitions import MergeQualcommImageMessageBox
 from src.qtui.plugin_merge_super import MergeImageDialog
 from src.qtui.plugin_trim_raw_image import TrimRawImageMessageBox
+from src.qtui.log_box import LogMessageBoxBase
 from src.qtui.projects import project_manger
 from src.qtui.settings import cfg
 
@@ -58,22 +59,9 @@ module_exec = os.path.join(prog_path, 'bin', "exec.sh").replace(os.sep, '/')
 module_error_codes = ModuleErrorCodes
 
 
-class _PluginLogStream:
-    def __init__(self, write_callback):
-        self.write_callback = write_callback
-
-    def write(self, text):
-        if text:
-            self.write_callback(text)
-        return len(text)
-
-    def flush(self):
-        pass
-
-
 class PluginShellWorker(QThread):
     output_received = Signal(str)
-    run_finished = Signal(bool, str)
+    run_finished = Signal(bool, int, str)
 
     def __init__(self, command: list[str], environment: dict[str, str]):
         super().__init__()
@@ -101,7 +89,7 @@ class PluginShellWorker(QThread):
             if process is not None and process.poll() is None:
                 process.terminate()
                 process.wait()
-            self.run_finished.emit(False, str(e) or repr(e))
+            self.run_finished.emit(False, -1, str(e) or repr(e))
             return
         finally:
             if process is not None:
@@ -110,10 +98,47 @@ class PluginShellWorker(QThread):
                 if process.stdout:
                     process.stdout.close()
 
-        self.run_finished.emit(
-            exit_code == 0,
-            "" if exit_code == 0 else f"Plugin exited with status {exit_code}."
-        )
+        self.run_finished.emit(exit_code == 0, exit_code, "")
+
+
+class PluginOutputDialog(MessageBoxBase):
+    def __init__(self, name: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(name)
+        self.viewLayout.addWidget(SubtitleLabel(name, self))
+        self.progress_ring = IndeterminateProgressRing(self)
+        self.progress_ring.setFixedSize(20, 20)
+
+        self.log_box = LogMessageBoxBase(self)
+        self.log_box.text_edit.setMinimumHeight(260)
+        self.viewLayout.addWidget(self.log_box)
+        self.status_label = BodyLabel(self.tr("Plugin is running..."), self)
+        status_layout = QHBoxLayout()
+        status_layout.addWidget(self.status_label)
+        status_layout.addStretch()
+        status_layout.addWidget(self.progress_ring)
+        self.viewLayout.addLayout(status_layout)
+        self.yesButton.setText(self.tr("Close"))
+        self.yesButton.setEnabled(False)
+        self.cancelButton.hide()
+        self.widget.setMinimumWidth(520)
+
+    def append_log(self, text: str):
+        self.log_box.append_log("INFO", text.rstrip("\r\n"))
+
+    def finish(self, success: bool, exit_code: int, message: str):
+        self.progress_ring.hide()
+        if success:
+            status = self.tr("Completed (exit code: {})").format(exit_code)
+            color = "#16a34a"
+        else:
+            status = self.tr("Failed (exit code: {})").format(exit_code)
+            if message:
+                status = f"{status}: {message}"
+            color = "#dc2626"
+        self.status_label.setText(status)
+        self.status_label.setStyleSheet(f"color: {color};")
+        self.yesButton.setEnabled(True)
 
 
 class ParseMessageBox(MessageBoxBase):
@@ -737,8 +762,6 @@ class UninstallMpk(MessageBoxBase):
 
         # Build dynamic content warning strings
         plugin_name = self.value2 or self.value
-        if plugin_name is None:
-            plugin_name = self.tr("Unknown Plugin")
 
         if not self.value:
             message_text = self.tr("Please select a plugin!")
@@ -1122,6 +1145,118 @@ class AppCardRich(CardWidget):
 
         self.hBoxLayout.addWidget(self.openButton, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.hBoxLayout.addWidget(self.moreButton, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+
+class RepoPluginCard(ExpandSettingCard):
+    """Collapsible Fluent card for a plugin repository entry."""
+
+    def __init__(self, plugin_info: dict, parent=None):
+        super().__init__(
+            FluentIcon.APPLICATION,
+            plugin_info.get("name", plugin_info.get("id", "")),
+            plugin_info.get("desc", ""),
+            parent,
+        )
+        self.plugin_info = plugin_info
+        self.openButton = PushButton(self.tr("Download"), self)
+        self.openButton.setFixedWidth(120)
+        self.addWidget(self.openButton)
+        self.card.setFixedHeight(95)
+        self.card.setIconSize(48, 48)
+        self.card.expandButton.setFixedSize(58, 30)
+        self.setViewportMargins(0, self.card.height(), 0, 0)
+        self.setFixedHeight(self.card.height())
+        content_font = self.card.contentLabel.font()
+        content_font.setPixelSize(12)
+        self.card.contentLabel.setFont(content_font)
+        self.card.contentLabel.setStyleSheet(
+            self.card.contentLabel.styleSheet() + "\nfont-size: 12px;"
+        )
+
+        self.details = CardWidget(self.view)
+        self.details.setObjectName("RepositoryPluginDetails")
+        details_layout = QVBoxLayout(self.details)
+        details_layout.setContentsMargins(22, 18, 22, 20)
+        details_layout.setSpacing(14)
+
+        identity = QHBoxLayout()
+        identity.setSpacing(14)
+        app_icon = IconWidget(FluentIcon.APPLICATION, self.details)
+        app_icon.setFixedSize(56, 56)
+        identity.addWidget(app_icon, 0)
+
+        identity_text = QVBoxLayout()
+        identity_text.setContentsMargins(0, 0, 0, 0)
+        identity_text.setSpacing(4)
+        name = SubtitleLabel(plugin_info.get("name", plugin_info.get("id", "")), self.details)
+        author = CaptionLabel(
+            self.tr("By {}").format(plugin_info.get("author", self.tr("Unknown"))),
+            self.details,
+        )
+        identity_text.addWidget(name)
+        identity_text.addWidget(author)
+        identity.addLayout(identity_text, 1)
+
+        version = str(plugin_info.get("version", self.tr("Unknown")))
+        version_badge = InfoBadge.success(f"v{version}", self.details)
+        identity.addWidget(version_badge, 0, Qt.AlignmentFlag.AlignTop)
+        details_layout.addLayout(identity)
+
+        details_layout.addWidget(HorizontalSeparator(self.details))
+
+        description_heading = BodyLabel(self.tr("About this plugin"), self.details)
+        description_heading.setStyleSheet("font-weight: 600;")
+        details_layout.addWidget(description_heading)
+        description = BodyLabel(plugin_info.get("desc", ""), self.details)
+        description.setWordWrap(True)
+        details_layout.addWidget(description)
+
+        metadata_layout = QHBoxLayout()
+        metadata_layout.setSpacing(10)
+        metadata_layout.addWidget(
+            self._metadata_card(self.tr("Supported system"), plugin_info.get("system", self.tr("Unknown"))),
+            1,
+        )
+        metadata_layout.addWidget(
+            self._metadata_card(
+                self.tr("Package size"),
+                utils.hum_convert(plugin_info.get("size", 0)),
+            ),
+            1,
+        )
+        metadata_layout.addWidget(
+            self._metadata_card(self.tr("Plugin ID"), plugin_info.get("id", self.tr("Unknown"))),
+            1,
+        )
+        details_layout.addLayout(metadata_layout)
+
+        dependencies = plugin_info.get("depend", [])
+        if dependencies:
+            details_layout.addWidget(HorizontalSeparator(self.details))
+            dependency_heading = BodyLabel(self.tr("Dependencies"), self.details)
+            dependency_heading.setStyleSheet("font-weight: 600;")
+            details_layout.addWidget(dependency_heading)
+            dependency_list = BodyLabel(
+                " ".join(dependencies),
+                self.details,
+            )
+            dependency_list.setWordWrap(True)
+            details_layout.addWidget(dependency_list)
+
+        self.viewLayout.addWidget(self.details)
+        self._adjustViewSize()
+
+    def _metadata_card(self, title, value):
+        card = CardWidget(self.details)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(4)
+        label = CaptionLabel(title, card)
+        value_label = BodyLabel(str(value), card)
+        value_label.setWordWrap(True)
+        layout.addWidget(label)
+        layout.addWidget(value_label)
+        return card
 
 
 class RomDownloadWorker(QThread):
@@ -1586,7 +1721,7 @@ class Events(QObject):
 events = Events()
 class PluginPage(QWidget):
     plugin_output = Signal(str, str)
-    plugin_completed = Signal(str, bool, str)
+    plugin_completed = Signal(str, bool, int, str)
     plugin_worker_stopped = Signal(str)
 
     def __init__(self, parent=None):
@@ -1790,14 +1925,7 @@ class PluginPage(QWidget):
 
         if self.SegmentedWidget.currentRouteKey() == 'Repo':
             for item in self.get_repo_plugins():
-                card = AppCardRich(
-                    icon=FluentIcon.DOWNLOAD,
-                    title=item["name"],
-                    author=item['author'],
-                    parent=self.scroll_content_repo,
-                    description=item['desc'],
-                    tags=[item['system'], item['version'], utils.hum_convert(item['size'])]
-                )
+                card = RepoPluginCard(item, self.scroll_content_repo)
                 card.openButton.setText(
                     self.tr("Download") if not module_manager.is_installed(item['id']) else self.tr("Reinstall"))
                 card.openButton.clicked.connect(
@@ -1964,42 +2092,18 @@ class PluginPage(QWidget):
     def exec_plugin(self, plugin_id):
         run_id = utils.v_code(10)
         name = module_manager.get_name(plugin_id)
-        running_bar = InfoBar.new(
-            icon=InfoBarIcon.INFORMATION,
-            title=self.tr("Running plugin"),
-            content=self.tr("{} is running...").format(name),
-            orient=Qt.Horizontal,
-            isClosable=True,
-            position=InfoBarPosition.TOP_RIGHT,
-            duration=-1,
-            parent=self.parent()
-        )
-        running_bar.repaint()
-        run_log = StringIO()
-
-        def update_log(text):
-            run_log.write(text)
-            content = run_log.getvalue()
-            if len(content) > 4000:
-                content = content[-4000:]
-                run_log.seek(0)
-                run_log.truncate()
-                run_log.write(content)
-            if isValid(running_bar):
-                running_bar.contentLabel.setText(content or self.tr("Plugin is running..."))
-                running_bar.repaint()
-
         success = True
-        result_text = ""
         try:
-            with redirect_stdout(_PluginLogStream(update_log)), redirect_stderr(_PluginLogStream(update_log)):
-                result = module_manager.run(plugin_id, async_shell=True)
+            result = module_manager.run(plugin_id, async_shell=True)
             if isinstance(result, PluginShellWorker):
+                output_window = PluginOutputDialog(name, self)
+                output_window.show()
+                output_window.raise_()
+                output_window.activateWindow()
                 self.plugin_runs[run_id] = {
                     "worker": result,
-                    "bar": running_bar,
+                    "output_window": output_window,
                     "name": name,
-                    "log": run_log,
                     "completed": False,
                     "stopped": False
                 }
@@ -2007,8 +2111,8 @@ class PluginPage(QWidget):
                     lambda text, run_id=run_id: self.plugin_output.emit(run_id, text)
                 )
                 result.run_finished.connect(
-                    lambda success, message, run_id=run_id: self.plugin_completed.emit(
-                        run_id, success, message
+                    lambda success, exit_code, message, run_id=run_id: self.plugin_completed.emit(
+                        run_id, success, exit_code, message
                     )
                 )
                 result.finished.connect(
@@ -2019,25 +2123,13 @@ class PluginPage(QWidget):
                 return
             if isinstance(result, int) and not isinstance(result, bool) and result != 0:
                 success = False
-                result_text = self.tr("Plugin exited with status {}.").format(result)
-            elif result is not None:
-                result_text = str(result)
-        except Exception as e:
+        except Exception:
             logging.exception("Failed to run plugin %s", plugin_id)
             success = False
-            result_text = str(e) or repr(e)
 
-        self._finish_plugin_run(running_bar, name, run_log, success, result_text)
-
-    def _finish_plugin_run(self, running_bar, name: str, run_log: StringIO, success: bool, result: str):
-        if isValid(running_bar):
-            running_bar.close()
-        content = run_log.getvalue().strip()
-        if result:
-            content = "\n".join(part for part in (content, result) if part)
         events.show_info_bar.emit(
             self.tr("Plugin done" if success else "Plugin failed"),
-            content or self.tr("{} finished.").format(name),
+            self.tr("{} finished.").format(name),
             3 if success else 1,
             5000
         )
@@ -2046,24 +2138,22 @@ class PluginPage(QWidget):
         state = self.plugin_runs.get(run_id)
         if not state or state["completed"]:
             return
-        log = state["log"]
-        log.write(text)
-        content = log.getvalue()
-        if len(content) > 4000:
-            content = content[-4000:]
-            log.seek(0)
-            log.truncate()
-            log.write(content)
-        if isValid(state["bar"]):
-            state["bar"].contentLabel.setText(content or self.tr("Plugin is running..."))
-            state["bar"].repaint()
+        if state["output_window"] and isValid(state["output_window"]):
+            state["output_window"].append_log(text)
 
-    def _complete_plugin_run(self, run_id: str, success: bool, result: str):
+    def _complete_plugin_run(self, run_id: str, success: bool, exit_code: int, message: str):
         state = self.plugin_runs.get(run_id)
         if not state or state["completed"]:
             return
         state["completed"] = True
-        self._finish_plugin_run(state["bar"], state["name"], state["log"], success, result)
+        if isValid(state["output_window"]):
+            state["output_window"].finish(success, exit_code, message)
+        events.show_info_bar.emit(
+            self.tr("Plugin done" if success else "Plugin failed"),
+            self.tr("{} finished.").format(state["name"]),
+            3 if success else 1,
+            5000
+        )
         if state["stopped"]:
             self.plugin_runs.pop(run_id, None)
 
